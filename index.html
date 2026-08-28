@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RAG Chatbot</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- ── Sidebar: upload + document list ── -->
+    <aside class="sidebar">
+      <p class="brand">The Desk</p>
+      <p class="brand-sub">Ollama · LangChain · FAISS</p>
+
+      <p class="section-label">Add documents</p>
+      <label class="dropzone" id="dropzone" for="file-input">
+        <div>📎 Click or drop PDFs here</div>
+        <input type="file" id="file-input" accept=".pdf" multiple>
+      </label>
+      <div id="upload-status"></div>
+
+      <p class="section-label" style="margin-top:26px;">Uploaded</p>
+      <div class="file-list" id="file-list">
+        {% for f in files %}
+          <div class="file-chip"><span class="tab">📄</span>{{ f }}</div>
+        {% endfor %}
+      </div>
+      {% if not files %}
+        <p class="empty-hint" id="empty-hint">Nothing uploaded yet — the assistant will answer from its own general knowledge until you add a PDF.</p>
+      {% endif %}
+
+      <button class="reset-btn" id="reset-btn">Clear conversation</button>
+    </aside>
+
+    <!-- ── Main: chat ── -->
+    <main class="chat-pane">
+      <div class="chat-header">
+        <h1>Ask about your documents</h1>
+        <p>Answers are grounded in your PDFs where possible, and fall back on general knowledge otherwise — each answer is tagged so you know which.</p>
+      </div>
+
+      <div class="messages" id="messages">
+        {% if not history %}
+        <div class="empty-state" id="empty-state">
+          <span class="big">Ask anything</span>
+          Upload a PDF on the left, or just start asking — the assistant can answer from its own knowledge too.
+        </div>
+        {% endif %}
+
+        {% for turn in history %}
+          <div class="msg-user">{{ turn.question }}</div>
+          <div class="msg-answer">
+            <div class="msg-answer-text">{{ turn.answer }}</div>
+          </div>
+        {% endfor %}
+      </div>
+
+      <form class="input-bar" id="chat-form">
+        <textarea id="question-input" rows="1" placeholder="Ask a question about your documents…" required></textarea>
+        <button type="submit" class="send-btn" id="send-btn">Ask</button>
+      </form>
+    </main>
+  </div>
+
+  <script>
+    const messagesEl = document.getElementById('messages');
+    const form = document.getElementById('chat-form');
+    const input = document.getElementById('question-input');
+    const sendBtn = document.getElementById('send-btn');
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('file-input');
+    const uploadStatus = document.getElementById('upload-status');
+    const fileList = document.getElementById('file-list');
+    const emptyHint = document.getElementById('empty-hint');
+    const resetBtn = document.getElementById('reset-btn');
+
+    function clearEmptyState() {
+      const empty = document.getElementById('empty-state');
+      if (empty) empty.remove();
+    }
+
+    function scrollToBottom() {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function badgeLabel(tag) {
+      if (tag === 'document') return '📄 From your documents';
+      if (tag === 'general') return '🧠 General knowledge';
+      return '🔗 Documents + general knowledge';
+    }
+
+    function renderSources(sources) {
+      if (!sources || sources.length === 0) return '';
+      const tags = sources.map(s => '<span class="src-tag">' + s.source + ' · p.' + s.page + '</span>').join('');
+      return '<div class="sources">Sources: ' + tags + '</div>';
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const question = input.value.trim();
+      if (!question) return;
+
+      clearEmptyState();
+
+      const userBubble = document.createElement('div');
+      userBubble.className = 'msg-user';
+      userBubble.textContent = question;
+      messagesEl.appendChild(userBubble);
+
+      const thinking = document.createElement('div');
+      thinking.className = 'thinking';
+      thinking.textContent = 'Thinking…';
+      messagesEl.appendChild(thinking);
+
+      input.value = '';
+      sendBtn.disabled = true;
+      scrollToBottom();
+
+      try {
+        const res = await fetch('/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question })
+        });
+        const data = await res.json();
+        thinking.remove();
+
+        const answerWrap = document.createElement('div');
+        answerWrap.className = 'msg-answer';
+
+        if (data.ok) {
+          answerWrap.innerHTML =
+            '<span class="badge ' + data.source_tag + '">' + badgeLabel(data.source_tag) + '</span>' +
+            '<div class="msg-answer-text">' + data.answer.replace(/</g, '&lt;') + '</div>' +
+            renderSources(data.sources);
+        } else {
+          answerWrap.innerHTML = '<div class="msg-answer-text">⚠️ ' + data.error + '</div>';
+        }
+
+        messagesEl.appendChild(answerWrap);
+        scrollToBottom();
+      } catch (err) {
+        thinking.remove();
+        const errBubble = document.createElement('div');
+        errBubble.className = 'msg-answer-text';
+        errBubble.textContent = '⚠️ Could not reach the server: ' + err;
+        messagesEl.appendChild(errBubble);
+      } finally {
+        sendBtn.disabled = false;
+        input.focus();
+      }
+    });
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    // ── Upload handling ──
+    fileInput.addEventListener('change', () => uploadFiles(fileInput.files));
+
+    ['dragover', 'dragleave', 'drop'].forEach(evt => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropzone.classList.toggle('dragover', evt === 'dragover');
+        if (evt === 'drop') uploadFiles(e.dataTransfer.files);
+      });
+    });
+
+    async function uploadFiles(files) {
+      if (!files || files.length === 0) return;
+      const formData = new FormData();
+      for (const f of files) formData.append('documents', f);
+
+      uploadStatus.textContent = 'Reading and indexing ' + files.length + ' file(s)…';
+
+      try {
+        const res = await fetch('/upload', { method: 'POST', body: formData });
+        const data = await res.json();
+
+        if (data.processed && data.processed.length > 0) {
+          if (emptyHint) emptyHint.remove();
+          data.processed.forEach(name => {
+            const chip = document.createElement('div');
+            chip.className = 'file-chip';
+            chip.innerHTML = '<span class="tab">📄</span>' + name;
+            fileList.appendChild(chip);
+          });
+          uploadStatus.textContent = '✓ Indexed ' + data.processed.length + ' file(s)';
+        }
+        if (data.errors && data.errors.length > 0) {
+          uploadStatus.textContent = '⚠️ ' + data.errors.join(' · ');
+        }
+      } catch (err) {
+        uploadStatus.textContent = '⚠️ Upload failed: ' + err;
+      }
+    }
+
+    // ── Reset conversation ──
+    resetBtn.addEventListener('click', async () => {
+      await fetch('/reset', { method: 'POST' });
+      messagesEl.innerHTML = '<div class="empty-state" id="empty-state"><span class="big">Ask anything</span>Conversation cleared. Your uploaded documents are still indexed.</div>';
+    });
+  </script>
+</body>
+</html>
